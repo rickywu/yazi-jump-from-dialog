@@ -1,0 +1,9 @@
+// Add this to your niri config (e.g. ~/.config/niri/config.kdl).
+// It makes the Yazi Jump window float, centered, with a comfortable size.
+window-rule {
+    match title="Yazi Jump"
+    open-floating true
+    default-column-width { proportion 0.6; }
+    default-window-height { proportion 0.7; }
+    default-floating-position x=0 y=0 relative-to="center"
+}

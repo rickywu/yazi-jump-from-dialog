@@ -1,0 +1,14 @@
+[[mgr.prepend_keymap]]
+on   = "Y"
+run  = "open"
+desc = "Select hovered file and exit"
+
+[[mgr.prepend_keymap]]
+on   = "<Esc>"
+run  = "quit"
+desc = "Quit Yazi"
+
+[[mgr.prepend_keymap]]
+on   = "<C-f>"
+run  = "plugin jump-fzf"
+desc = "Fzf current directory with recent paths"

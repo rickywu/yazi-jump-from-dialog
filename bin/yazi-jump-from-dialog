@@ -1,0 +1,241 @@
+#!/bin/sh
+# yazi-jump-from-dialog: Open Yazi from the current file dialog's path,
+# let the user navigate/select with fzf, then jump the dialog to that path.
+
+set -e
+
+# Resolve command paths explicitly, since niri-spawned processes may have a
+# minimal PATH and Ghostty will fail with "Requested executable not found".
+WL_PASTE=$(command -v wl-paste || echo /usr/bin/wl-paste)
+WL_COPY=$(command -v wl-copy || echo /usr/bin/wl-copy)
+DOTOOL=$(command -v dotool || echo /usr/bin/dotool)
+WTYPE=$(command -v wtype || echo /usr/bin/wtype)
+FOOT=$(command -v foot || echo /usr/bin/foot)
+GHOSTTY=$(command -v ghostty || echo /usr/bin/ghostty)
+YAZI=$(command -v yazi || echo /usr/bin/yazi)
+# xdotool is optional; used as a fast path for XWayland windows (e.g. WeChat).
+XDOTOOL=$(command -v xdotool || echo /usr/bin/xdotool)
+
+for cmd in "$WL_PASTE" "$WL_COPY" "$DOTOOL" "$GHOSTTY" "$YAZI"; do
+	if [ ! -x "$cmd" ]; then
+		notify-send -u critical "Yazi Jump" "Missing executable: $cmd" 2>/dev/null || true
+		exit 1
+	fi
+done
+
+SELECTED_PATH_FILE="/tmp/yazi-jump-selected-path"
+CWD_PATH_FILE="/tmp/yazi-jump-cwd"
+DEBUG_FILE="/tmp/yazi-jump-debug.log"
+HISTORY_FILE="${HOME}/.local/share/yazi-jump/history"
+
+log_time() {
+	# Only log when explicitly debugging; set YAZI_JUMP_DEBUG=1 to enable.
+	if [ -n "$YAZI_JUMP_DEBUG" ]; then
+		printf '%s %s\n' "$(date +%H:%M:%S.%3N)" "$1" >> "$DEBUG_FILE"
+	fi
+}
+
+# Try to get the most recent path from history as a fallback starting point.
+recent_path() {
+	if [ -f "$HISTORY_FILE" ]; then
+		local p
+		p=$(head -n 1 "$HISTORY_FILE" 2>/dev/null)
+		if [ -n "$p" ]; then
+			if [ -d "$p" ]; then
+				printf '%s' "$p"
+				return 0
+			elif [ -f "$p" ]; then
+				dirname "$p"
+				return 0
+			fi
+		fi
+	fi
+	return 1
+}
+
+# Validate that a string looks like an absolute file-system path.
+is_valid_path() {
+	case "$1" in
+		/*) [ -d "$1" ] || [ -f "$1" ] ;;
+		*) false ;;
+	esac
+}
+
+# Clean up any stale selection
+rm -f "$SELECTED_PATH_FILE" "$CWD_PATH_FILE"
+log_time "start"
+
+# Save original clipboard so we can restore it later
+original_clipboard=$("$WL_PASTE" 2>/dev/null || true)
+log_time "clipboard saved"
+
+# Remember the active window ID before launching Yazi. In XWayland, focus can
+# return to the parent application window after Yazi closes, so we explicitly
+# re-activate the dialog before sending the path back.
+dialog_window_id=""
+skip_dialog_path=${YAZI_JUMP_NO_DIALOG_PATH:-}
+dialog_class=""
+if [ -x "$XDOTOOL" ]; then
+	dialog_window_id=$("$XDOTOOL" getactivewindow 2>/dev/null) || dialog_window_id=""
+	if [ -n "$dialog_window_id" ]; then
+		dialog_class=$("$XDOTOOL" getwindowclassname "$dialog_window_id" 2>/dev/null | tr '[:upper:]' '[:lower:]') || dialog_class=""
+		case "$dialog_class" in
+			*wechat*) skip_dialog_path=1 ;;
+		esac
+	fi
+fi
+log_time "dialog window id: $dialog_window_id"
+log_time "dialog class: $dialog_class"
+
+# Send the final path to the dialog, choosing the fastest available backend.
+send_path_to_dialog() {
+	local path=$1
+	# Put the path on the clipboard and paste it, avoiding input-method quirks
+	# that can appear when typing character-by-character into XWayland apps.
+	printf '%s' "$path" | "$WL_COPY"
+	log_time "path copied to clipboard"
+	if [ -n "$dialog_window_id" ]; then
+		log_time "using xdotool clipboard paste for XWayland"
+		# Make sure the file dialog itself has focus before sending keystrokes.
+		"$XDOTOOL" windowactivate --sync "$dialog_window_id"
+		log_time "dialog window activated"
+		"$XDOTOOL" key --clearmodifiers ctrl+l
+		sleep 0.05
+		"$XDOTOOL" key --clearmodifiers ctrl+a
+		sleep 0.05
+		"$XDOTOOL" key --clearmodifiers ctrl+v
+		sleep 0.05
+		"$XDOTOOL" key Return
+	else
+		# Native Wayland: prefer wtype over dotool because it avoids uinput init.
+		if [ -x "$WTYPE" ]; then
+			log_time "using wtype type for Wayland"
+			"$WTYPE" -d 0 \
+				-M ctrl -k l -m ctrl \
+				-M ctrl -k a -m ctrl \
+				-s 50 \
+				"$path" \
+				-k Return
+		else
+			log_time "using dotool"
+			{
+				printf 'keydelay 0\n'
+				printf 'typedelay 0\n'
+				printf 'key ctrl+l\n'
+				printf 'key ctrl+a\n'
+				printf 'type %s\n' "$path"
+				printf 'key enter\n'
+			} | "$DOTOOL"
+		fi
+	fi
+}
+
+# Step 1: Try to read the file dialog's current path from its location bar.
+# Some dialogs (e.g. custom ones like WeChat) don't expose a path, so we fall
+# back to the most recent path from history.
+# Set YAZI_JUMP_NO_DIALOG_PATH=1 to force skipping this step.
+if [ -n "$skip_dialog_path" ]; then
+	log_time "dialog path reading skipped"
+	dialog_path=$(recent_path) || dialog_path="${HOME:-/home/$USER}"
+	log_time "fallback path: $dialog_path"
+else
+	# Read the dialog's current location. On native Wayland use wtype if available
+	# (much faster than dotool); otherwise fall back to dotool.
+	if [ -z "$dialog_window_id" ] && [ -x "$WTYPE" ]; then
+		log_time "using wtype to read dialog path"
+		"$WTYPE" -d 0 \
+			-M ctrl -k l -m ctrl \
+			-M ctrl -k a -m ctrl \
+			-M ctrl -k c -m ctrl \
+			-k Escape
+	else
+		log_time "using dotool to read dialog path"
+		{
+			printf 'keydelay 0\n'
+			printf 'typedelay 0\n'
+			printf 'key ctrl+l\n'
+			printf 'key ctrl+a\n'
+			printf 'key ctrl+c\n'
+			printf 'key escape\n'
+		} | "$DOTOOL"
+	fi
+	sleep 0.05
+
+	dialog_path_raw=$("$WL_PASTE" 2>/dev/null || true)
+	log_time "clipboard after dialog keys: $dialog_path_raw"
+
+	dialog_path=""
+	if [ -n "$dialog_path_raw" ]; then
+		# Remove file:// URI prefix if present
+		dialog_path=$(printf '%s' "$dialog_path_raw" | sed 's|^file://||')
+		# If it's a file, use its directory
+		if [ -f "$dialog_path" ] && [ ! -d "$dialog_path" ]; then
+			dialog_path=$(dirname "$dialog_path")
+		fi
+	fi
+
+	if is_valid_path "$dialog_path"; then
+		log_time "using dialog path: $dialog_path"
+	else
+		dialog_path=$(recent_path) || dialog_path="${HOME:-/home/$USER}"
+		log_time "fallback path: $dialog_path"
+	fi
+fi
+
+# Restore clipboard before opening Yazi (Yazi will write its own path)
+printf '%s' "$original_clipboard" | "$WL_COPY"
+log_time "clipboard restored"
+
+# Step 2: Open Yazi at the chosen starting path in a floating terminal.
+# --chooser-file writes the opened file on exit.
+# --cwd-file writes the final directory on exit (used when user navigates and quits).
+# Prefer foot for speed; fall back to ghostty if foot is not available.
+if [ -x "$FOOT" ]; then
+	"$FOOT" --config="${HOME}/.config/foot/foot-yazi.ini" --title="Yazi Jump" \
+		"$YAZI" --chooser-file="$SELECTED_PATH_FILE" --cwd-file="$CWD_PATH_FILE" "$dialog_path"
+else
+	"$GHOSTTY" --title="Yazi Jump" \
+		-e "$YAZI" --chooser-file="$SELECTED_PATH_FILE" --cwd-file="$CWD_PATH_FILE" "$dialog_path"
+fi
+log_time "yazi exited"
+
+# Step 3: Read the path selected inside Yazi.
+# File selected via Y/l/Enter -> chooser file.
+# Directory reached and quit via q -> cwd file.
+selected_path=""
+if [ -f "$SELECTED_PATH_FILE" ] && [ -s "$SELECTED_PATH_FILE" ]; then
+	selected_path=$(cat "$SELECTED_PATH_FILE")
+	rm -f "$SELECTED_PATH_FILE" "$CWD_PATH_FILE"
+elif [ -f "$CWD_PATH_FILE" ] && [ -s "$CWD_PATH_FILE" ]; then
+	selected_path=$(cat "$CWD_PATH_FILE")
+	rm -f "$SELECTED_PATH_FILE" "$CWD_PATH_FILE"
+fi
+
+# Save the selected path to history for future fzf recent-files integration.
+if [ -n "$selected_path" ]; then
+	mkdir -p "$(dirname "$HISTORY_FILE")"
+	{ printf '%s\n' "$selected_path"; tail -n 199 "$HISTORY_FILE" 2>/dev/null; } \
+		| awk '!seen[$0]++' > "$HISTORY_FILE.tmp" && mv "$HISTORY_FILE.tmp" "$HISTORY_FILE"
+fi
+
+log_time "selected path: $selected_path"
+
+# Step 4: Send the selected path back to the file dialog.
+if [ -n "$selected_path" ]; then
+	# For folder paths, append a trailing slash so Wine/Windows-style dialogs
+	# (like WeChat's) treat it as a directory to navigate into rather than a
+	# filename that doesn't exist.
+	send_path="$selected_path"
+	if [ -d "$send_path" ]; then
+		case "$send_path" in
+			*/) ;;
+			*) send_path="$send_path/" ;;
+		esac
+	fi
+	send_path_to_dialog "$send_path"
+	log_time "path sent to dialog"
+fi
+
+# Restore original clipboard
+printf '%s' "$original_clipboard" | "$WL_COPY"
+log_time "done"

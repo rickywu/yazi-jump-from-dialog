@@ -1,0 +1,5 @@
+// Add these to your niri binds (e.g. ~/.config/niri/dms/binds.kdl).
+// Mod+P: fast mode, skips reading the dialog's current path.
+// Mod+Ctrl+P: reads the dialog's current path before opening Yazi.
+Mod+P hotkey-overlay-title="Yazi: Jump Fast" { spawn "sh" "-c" "YAZI_JUMP_NO_DIALOG_PATH=1 yazi-jump-from-dialog"; }
+Mod+Ctrl+P hotkey-overlay-title="Yazi: Jump from Dialog Path" { spawn "yazi-jump-from-dialog"; }
